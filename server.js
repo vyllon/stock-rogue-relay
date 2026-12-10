@@ -1,4 +1,4 @@
-// Stock Rogue relay server v2 — rooms of up to 4 players joined with a 5-digit code.
+// Stock Rogue relay server v2.1 — rooms of up to 4 players joined with a 5-digit code.
 // No dependencies (plain Node 18+).
 //   Control (text JSON):
 //     -> {"t":"host","max":4}            <- {"t":"room","code":"12345","slot":0}
@@ -11,6 +11,10 @@ const crypto = require("crypto");
 
 const PORT = process.env.PORT || 8080;
 const MAX_FRAME = 256 * 1024;
+// v2.1: how long a player may go completely silent before the relay drops them. Phones (iOS Safari
+// especially) can pause a tab for a while; the game itself waits 60 s, so the relay waits a bit longer.
+const SILENT_MS = Number(process.env.SILENT_MS) || 75000;
+const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS) || 10000;
 const rooms = new Map(); // code -> { host, guest }
 let nextId = 1;
 
@@ -26,7 +30,7 @@ server.on("upgrade", (req, socket) => {
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
-  const c = { id: nextId++, socket, buf: Buffer.alloc(0), frag: null, room: null, slot: -1, alive: true, open: true };
+  const c = { id: nextId++, socket, buf: Buffer.alloc(0), frag: null, room: null, slot: -1, lastSeen: Date.now(), open: true };
   socket.on("data", (d) => onData(c, d));
   socket.on("close", () => onClose(c));
   socket.on("error", () => socket.destroy());
@@ -47,6 +51,7 @@ function send(c, op, payload) {
 const sendJSON = (c, o) => send(c, 0x1, Buffer.from(JSON.stringify(o)));
 
 function onData(c, d) {
+  c.lastSeen = Date.now(); // any bytes at all (game data, control, pong) count as "still here"
   c.buf = Buffer.concat([c.buf, d]);
   while (c.buf.length >= 2) {
     const b0 = c.buf[0], b1 = c.buf[1];
@@ -72,7 +77,7 @@ function onData(c, d) {
       if (fin) onMessage(c, op, payload); else c.frag = { op, parts: [payload] };
     } else if (op === 0x8) { send(c, 0x8, Buffer.alloc(0)); c.socket.end(); }
     else if (op === 0x9) send(c, 0xA, payload);
-    else if (op === 0xA) c.alive = true;
+    else if (op === 0xA) { /* pong: lastSeen already updated in onData */ }
   }
 }
 
@@ -87,7 +92,6 @@ function newCode() {
 function others(r, c) { return r.members.filter((m) => m && m !== c); }
 
 function onMessage(c, op, payload) {
-  c.alive = true;
   const r = c.room && rooms.get(c.room);
   if (op === 0x2) { // game data: to everyone else, tagged with the sender's slot
     if (!r) return;
@@ -141,13 +145,17 @@ function onClose(c) {
 
 function log(s) { console.log(new Date().toISOString(), s); }
 
-// drop dead connections (closed laptop, lost Wi-Fi) every 30 s
+// drop dead connections (closed laptop, lost Wi-Fi): ping every 10 s, drop only after SILENT_MS of total silence
 setInterval(() => {
+  const now = Date.now();
   for (const r of rooms.values()) for (const c of r.members) {
     if (!c || !c.open) continue;
-    if (!c.alive) { c.socket.destroy(); continue; }
-    c.alive = false; send(c, 0x9, Buffer.alloc(0));
+    if (now - c.lastSeen > SILENT_MS) {
+      log(`room ${c.room}: slot ${c.slot} silent for ${Math.round((now - c.lastSeen) / 1000)} s, dropping`);
+      c.socket.destroy(); continue;
+    }
+    send(c, 0x9, Buffer.alloc(0));
   }
-}, 30000);
+}, HEARTBEAT_MS);
 
 server.listen(PORT, () => log(`Stock Rogue relay listening on ${PORT}`));
