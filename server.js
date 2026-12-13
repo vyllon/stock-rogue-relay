@@ -1,26 +1,29 @@
-// Stock Rogue relay server v2.1 — rooms of up to 4 players joined with a 5-digit code.
+// Stock Rogue / ROGUE52 relay server — pairs players by a 5-digit room code and forwards their game messages.
 // No dependencies (plain Node 18+).
-//   Control (text JSON):
-//     -> {"t":"host","max":4}            <- {"t":"room","code":"12345","slot":0}
-//     -> {"t":"join","code":"12345"}      <- {"t":"joined","slot":k}   (others get {"t":"peer_in","slot":k})
-//     -> {"t":"lock","on":true|false}     host only: stop / allow new joins (match in progress)
-//     <- {"t":"peer_out","slot":k}        someone left;  <- {"t":"host_left"} the host left (room closes)
-//   Game data (binary): forwarded to every other member, prefixed with 1 byte = sender slot.
+//
+// CLASSIC rooms (Stock Rogue, unchanged):
+//   {"t":"host"} -> {"t":"room","code":"12345"}
+//   {"t":"join","code":"12345"} -> {"t":"paired"} to both
+//   Game messages (binary): forwarded untouched to the partner. A disconnect sends {"t":"left"} to the other.
+//
+// GROUP rooms (ROGUE52, v2): the host says how many players and which game.
+//   {"t":"host","game":"rogue52","max":4} -> {"t":"room","code":"12345"}
+//   {"t":"join","code":"12345","game":"rogue52"} -> guest gets {"t":"paired","slot":1..3}, host gets {"t":"peer","slot":n}
+//   Binary from a guest goes to the HOST only, with the guest's slot number added as the first byte.
+//   Binary from the host goes to EVERY guest, untouched.
+//   A guest leaving: host gets {"t":"left","slot":n}. The host leaving closes the room: guests get {"t":"left","slot":0}.
+//   Joining a room of another game gets an error (a Stock Rogue code won't work in ROGUE52 and vice versa).
 const http = require("http");
 const crypto = require("crypto");
 
 const PORT = process.env.PORT || 8080;
 const MAX_FRAME = 256 * 1024;
-// v2.1: how long a player may go completely silent before the relay drops them. Phones (iOS Safari
-// especially) can pause a tab for a while; the game itself waits 60 s, so the relay waits a bit longer.
-const SILENT_MS = Number(process.env.SILENT_MS) || 75000;
-const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS) || 10000;
-const rooms = new Map(); // code -> { host, guest }
+const rooms = new Map(); // code -> { host, guest } (classic) | { host, group: true, game, max, guests: [] }
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/plain" });
-  res.end(`Stock Rogue relay OK. Rooms open: ${rooms.size}\n`);
+  res.end(`Stock Rogue relay OK (v2: ROGUE52 group rooms). Rooms open: ${rooms.size}\n`);
 });
 
 server.on("upgrade", (req, socket) => {
@@ -30,7 +33,7 @@ server.on("upgrade", (req, socket) => {
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
-  const c = { id: nextId++, socket, buf: Buffer.alloc(0), frag: null, room: null, slot: -1, lastSeen: Date.now(), open: true };
+  const c = { id: nextId++, socket, buf: Buffer.alloc(0), frag: null, room: null, partner: null, alive: true, open: true };
   socket.on("data", (d) => onData(c, d));
   socket.on("close", () => onClose(c));
   socket.on("error", () => socket.destroy());
@@ -51,7 +54,6 @@ function send(c, op, payload) {
 const sendJSON = (c, o) => send(c, 0x1, Buffer.from(JSON.stringify(o)));
 
 function onData(c, d) {
-  c.lastSeen = Date.now(); // any bytes at all (game data, control, pong) count as "still here"
   c.buf = Buffer.concat([c.buf, d]);
   while (c.buf.length >= 2) {
     const b0 = c.buf[0], b1 = c.buf[1];
@@ -77,7 +79,7 @@ function onData(c, d) {
       if (fin) onMessage(c, op, payload); else c.frag = { op, parts: [payload] };
     } else if (op === 0x8) { send(c, 0x8, Buffer.alloc(0)); c.socket.end(); }
     else if (op === 0x9) send(c, 0xA, payload);
-    else if (op === 0xA) { /* pong: lastSeen already updated in onData */ }
+    else if (op === 0xA) c.alive = true;
   }
 }
 
@@ -89,73 +91,90 @@ function newCode() {
   return null;
 }
 
-function others(r, c) { return r.members.filter((m) => m && m !== c); }
-
 function onMessage(c, op, payload) {
-  const r = c.room && rooms.get(c.room);
-  if (op === 0x2) { // game data: to everyone else, tagged with the sender's slot
-    if (!r) return;
-    const out = Buffer.concat([Buffer.from([c.slot]), payload]);
-    for (const m of others(r, c)) send(m, 0x2, out);
+  c.alive = true;
+  if (op === 0x2) { // game data
+    if (c.group) { // ROGUE52 group room
+      const r = rooms.get(c.room);
+      if (!r) return;
+      if (r.host === c) { for (const g of r.guests) if (g) send(g, 0x2, payload); }
+      else send(r.host, 0x2, Buffer.concat([Buffer.from([c.slot]), payload]));
+      return;
+    }
+    if (c.partner) send(c.partner, 0x2, payload); // classic: straight to the partner
     return;
   }
   let m;
   try { m = JSON.parse(payload.toString("utf8")); } catch { return; }
-  if (m.t === "host" && !c.room) {
+  if (m.t === "host" && !c.room && m.game) { // group room
     const code = newCode();
     if (!code) return sendJSON(c, { t: "err", msg: "Server is full, try again later" });
-    const max = Math.max(2, Math.min(6, Number(m.max) || 2));
-    const members = new Array(max).fill(null);
-    members[0] = c;
-    rooms.set(code, { members, locked: false });
-    c.room = code; c.slot = 0;
-    sendJSON(c, { t: "room", code, slot: 0 });
-    log(`room ${code} opened by #${c.id} (max ${max})`);
+    const max = Math.max(2, Math.min(4, Number(m.max) || 2));
+    rooms.set(code, { host: c, group: true, game: String(m.game), max, guests: [] });
+    c.room = code; c.group = true; c.slot = 0;
+    sendJSON(c, { t: "room", code });
+    log(`group room ${code} (${m.game}, ${max}) opened by #${c.id}`);
+  } else if (m.t === "join" && !c.room && (m.game || (rooms.get(String(m.code || "")) || {}).group)) {
+    const code = String(m.code || "");
+    const r = rooms.get(code);
+    if (!r) return sendJSON(c, { t: "err", msg: `No room with code ${code}` });
+    if (!r.group || r.game !== String(m.game || "")) return sendJSON(c, { t: "err", msg: "That code is for a different game" });
+    let slot = 0;
+    for (let s = 1; s < r.max; s++) if (!r.guests[s - 1]) { slot = s; break; }
+    if (!slot || r.started) return sendJSON(c, { t: "err", msg: r.started ? "That game already started" : "That room is full" });
+    r.guests[slot - 1] = c; c.room = code; c.group = true; c.slot = slot;
+    sendJSON(c, { t: "paired", slot }); sendJSON(r.host, { t: "peer", slot });
+    log(`group room ${code}: #${c.id} joined as slot ${slot}`);
+  } else if (m.t === "lock" && c.group) { // host started the game: no more joins
+    const r = rooms.get(c.room);
+    if (r && r.host === c) r.started = true;
+  } else if (m.t === "host" && !c.room) {
+    const code = newCode();
+    if (!code) return sendJSON(c, { t: "err", msg: "Server is full, try again later" });
+    rooms.set(code, { host: c, guest: null });
+    c.room = code;
+    sendJSON(c, { t: "room", code });
+    log(`room ${code} opened by #${c.id}`);
   } else if (m.t === "join" && !c.room) {
     const code = String(m.code || "");
-    const room = rooms.get(code);
-    if (!room) return sendJSON(c, { t: "err", msg: `No room with code ${code}` });
-    if (room.locked) return sendJSON(c, { t: "err", msg: "That room is in a match right now. Try again in a minute." });
-    const slot = room.members.indexOf(null);
-    if (slot < 0) return sendJSON(c, { t: "err", msg: "That room is full" });
-    room.members[slot] = c; c.room = code; c.slot = slot;
-    sendJSON(c, { t: "joined", slot });
-    for (const o of others(room, c)) sendJSON(o, { t: "peer_in", slot });
-    log(`room ${code}: #${c.id} joined as slot ${slot}`);
-  } else if (m.t === "lock" && r && c.slot === 0) {
-    r.locked = !!m.on;
+    const r = rooms.get(code);
+    if (!r) return sendJSON(c, { t: "err", msg: `No room with code ${code}` });
+    if (r.guest) return sendJSON(c, { t: "err", msg: "That room is already full" });
+    r.guest = c; c.room = code; c.partner = r.host; r.host.partner = c;
+    sendJSON(r.host, { t: "paired" }); sendJSON(c, { t: "paired" });
+    log(`room ${code}: #${c.id} joined #${r.host.id}`);
   }
 }
 
 function onClose(c) {
   if (!c.open) return;
   c.open = false;
-  const r = c.room && rooms.get(c.room);
-  if (!r) return;
-  r.members[c.slot] = null;
-  if (c.slot === 0) { // host left: close the room
-    for (const o of r.members) if (o) { sendJSON(o, { t: "host_left" }); o.room = null; }
-    rooms.delete(c.room);
-    log(`room ${c.room} closed (host left)`);
-  } else {
-    for (const o of r.members) if (o) sendJSON(o, { t: "peer_out", slot: c.slot });
-    log(`room ${c.room}: slot ${c.slot} left`);
+  if (c.group) {
+    const r = rooms.get(c.room);
+    if (!r) return;
+    if (r.host === c) {
+      for (const g of r.guests) if (g) { sendJSON(g, { t: "left", slot: 0 }); g.room = null; }
+      rooms.delete(c.room); log(`group room ${c.room} closed`);
+    } else {
+      r.guests[c.slot - 1] = null;
+      sendJSON(r.host, { t: "left", slot: c.slot });
+    }
+    return;
   }
+  if (c.partner) { sendJSON(c.partner, { t: "left" }); c.partner.partner = null; }
+  const r = c.room && rooms.get(c.room);
+  if (r && (r.host === c || r.guest === c)) { rooms.delete(c.room); log(`room ${c.room} closed`); }
 }
 
 function log(s) { console.log(new Date().toISOString(), s); }
 
-// drop dead connections (closed laptop, lost Wi-Fi): ping every 10 s, drop only after SILENT_MS of total silence
+// drop dead connections (closed laptop, lost Wi-Fi) every 30 s
 setInterval(() => {
-  const now = Date.now();
-  for (const r of rooms.values()) for (const c of r.members) {
+  for (const r of rooms.values()) for (const c of (r.group ? [r.host, ...r.guests] : [r.host, r.guest])) {
     if (!c || !c.open) continue;
-    if (now - c.lastSeen > SILENT_MS) {
-      log(`room ${c.room}: slot ${c.slot} silent for ${Math.round((now - c.lastSeen) / 1000)} s, dropping`);
-      c.socket.destroy(); continue;
-    }
-    send(c, 0x9, Buffer.alloc(0));
+    if (!c.alive) { c.socket.destroy(); continue; }
+    c.alive = false; send(c, 0x9, Buffer.alloc(0));
   }
-}, HEARTBEAT_MS);
+}, 30000);
 
 server.listen(PORT, () => log(`Stock Rogue relay listening on ${PORT}`));
