@@ -1,4 +1,4 @@
-// Stock Rogue + ROGUE52 relay server v2.2 — rooms joined with a 5-digit code. No dependencies (plain Node 18+).
+// Stock Rogue + ROGUE52 relay server v2.3 — rooms joined with a 5-digit code. No dependencies (plain Node 18+).
 //
 // STOCK ROGUE rooms (v2.1, unchanged) — no "game" field:
 //     -> {"t":"host","max":4}            <- {"t":"room","code":"12345","slot":0}
@@ -20,16 +20,18 @@ const crypto = require("crypto");
 
 const PORT = process.env.PORT || 8080;
 const MAX_FRAME = 256 * 1024;
+const MAX_WAITING = 8 * 1024 * 1024; // v2.3: unsent data for one slow player before they are dropped
 // v2.1: how long a player may go completely silent before the relay drops them. Phones (iOS Safari
 // especially) can pause a tab for a while; the game itself waits 60 s, so the relay waits a bit longer.
 const SILENT_MS = Number(process.env.SILENT_MS) || 75000;
 const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS) || 10000;
+const clients = new Set(); // v2.3: everyone connected, in a room or not
 const rooms = new Map(); // code -> { members: [host, ...], locked, game? }  (game set = ROGUE52 group room)
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/plain" });
-  res.end(`Stock Rogue relay OK (v2.2: + ROGUE52 group rooms). Rooms open: ${rooms.size}\n`);
+  res.end(`Stock Rogue relay OK (v2.3: + ROGUE52 group rooms). Rooms open: ${rooms.size}\n`);
 });
 
 server.on("upgrade", (req, socket) => {
@@ -39,9 +41,11 @@ server.on("upgrade", (req, socket) => {
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
-  const c = { id: nextId++, socket, buf: Buffer.alloc(0), frag: null, room: null, slot: -1, lastSeen: Date.now(), open: true };
-  socket.on("data", (d) => onData(c, d));
-  socket.on("close", () => onClose(c));
+  const c = { id: nextId++, socket, buf: Buffer.alloc(0), frag: null, room: null, slot: -1, lastSeen: Date.now(), loneSince: Date.now(), open: true };
+  clients.add(c);
+  // v2.3: a bad message only ever ends the connection that sent it. It used to stop the server and every match on it.
+  socket.on("data", (d) => { try { onData(c, d); } catch (e) { log(`#${c.id} dropped: ${e.message}`); socket.destroy(); } });
+  socket.on("close", () => { clients.delete(c); onClose(c); });
   socket.on("error", () => socket.destroy());
 });
 
@@ -55,7 +59,9 @@ function frame(op, payload) {
 }
 
 function send(c, op, payload) {
-  if (c && c.open && !c.socket.destroyed) c.socket.write(frame(op, payload));
+  if (!c || !c.open || c.socket.destroyed) return;
+  if (c.socket.writableLength > MAX_WAITING) return c.socket.destroy();
+  c.socket.write(frame(op, payload));
 }
 const sendJSON = (c, o) => send(c, 0x1, Buffer.from(JSON.stringify(o)));
 
@@ -80,10 +86,11 @@ function onData(c, d) {
     c.buf = c.buf.subarray(need);
     if (op === 0x0) { // continuation
       if (!c.frag) continue;
-      c.frag.parts.push(payload);
+      c.frag.parts.push(payload); c.frag.size += payload.length;
+      if (c.frag.size > MAX_FRAME || c.frag.parts.length > 1024) return c.socket.destroy(); // v2.3: a message in pieces has the same limit
       if (fin) { const f = c.frag; c.frag = null; onMessage(c, f.op, Buffer.concat(f.parts)); }
     } else if (op === 0x1 || op === 0x2) {
-      if (fin) onMessage(c, op, payload); else c.frag = { op, parts: [payload] };
+      if (fin) onMessage(c, op, payload); else c.frag = { op, parts: [payload], size: payload.length };
     } else if (op === 0x8) { send(c, 0x8, Buffer.alloc(0)); c.socket.end(); }
     else if (op === 0x9) send(c, 0xA, payload);
     else if (op === 0xA) { /* pong: lastSeen already updated in onData */ }
@@ -115,7 +122,8 @@ function onMessage(c, op, payload) {
   }
   let m;
   try { m = JSON.parse(payload.toString("utf8")); } catch { return; }
-  const game = m.game ? String(m.game) : "";
+  if (!m || typeof m !== "object") return;
+  const game = m.game ? String(m.game).slice(0, 64) : "";
   if (m.t === "host" && !c.room) {
     const code = newCode();
     if (!code) return sendJSON(c, { t: "err", msg: "Server is full, try again later" });
@@ -155,7 +163,7 @@ function onClose(c) {
   if (!r) return;
   r.members[c.slot] = null;
   if (c.slot === 0) { // host left: close the room
-    for (const o of r.members) if (o) { sendJSON(o, r.game ? { t: "left", slot: 0 } : { t: "host_left" }); o.room = null; }
+    for (const o of r.members) if (o) { sendJSON(o, r.game ? { t: "left", slot: 0 } : { t: "host_left" }); o.room = null; o.loneSince = Date.now(); }
     rooms.delete(c.room);
     log(`room ${c.room} closed (host left)`);
   } else {
@@ -170,8 +178,9 @@ function log(s) { console.log(new Date().toISOString(), s); }
 // drop dead connections (closed laptop, lost Wi-Fi): ping every 10 s, drop only after SILENT_MS of total silence
 setInterval(() => {
   const now = Date.now();
-  for (const r of rooms.values()) for (const c of r.members) {
-    if (!c || !c.open) continue;
+  for (const c of clients) {
+    if (!c.open) continue;
+    if (!c.room) { if (now - c.loneSince > SILENT_MS) c.socket.destroy(); continue; } // v2.3: connected but never in a room
     if (now - c.lastSeen > SILENT_MS) {
       log(`room ${c.room}: slot ${c.slot} silent for ${Math.round((now - c.lastSeen) / 1000)} s, dropping`);
       c.socket.destroy(); continue;
